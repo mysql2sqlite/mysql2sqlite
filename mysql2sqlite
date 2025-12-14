@@ -143,6 +143,63 @@ inView != 0 { next }
 # CREATE DATABASE is not supported
 /^(CREATE DATABASE|create database)/ { next }
 
+# Handle ALTER TABLE statements
+/^(ALTER TABLE|alter table)/ {
+  inAlterTable = 1
+  alterStatement = $0
+  alterTableName = ""
+  alterIndexName = ""
+  isAddIndex = 0
+  next
+}
+
+# Continue collecting ALTER TABLE statement lines
+inAlterTable != 0 {
+  alterStatement = alterStatement " " $0
+
+  # Check if this is an ADD INDEX statement (might be on any line)
+  if( /ADD INDEX|add index/ ) {
+    isAddIndex = 1
+    # Extract index name from this line
+    if( match( $0, /(ADD INDEX|add index) `[^`]+/ ) ){
+      indexMatch = substr( $0, RSTART, RLENGTH )
+      if( match( indexMatch, /`[^`]+$/ ) ){
+        alterIndexName = substr( indexMatch, RSTART+1, RLENGTH-1 )
+      }
+    }
+  }
+
+  # Extract table name (might be on any line with backticks)
+  if( alterTableName == "" && match( $0, /`[^`]+/ ) ){
+    alterTableName = substr( $0, RSTART+1, RLENGTH-1 )
+  }
+
+  if( /;$/ ) {
+    # End of ALTER TABLE statement
+    if( isAddIndex && alterTableName != "" && alterIndexName != "" ) {
+      # Extract column list from the entire statement
+      if( match( alterStatement, /\([^)]+\)/ ) ){
+        columnList = substr( alterStatement, RSTART+1, RLENGTH-2 )
+        gsub( /[ \t\n\r]+/, " ", columnList )  # clean whitespace
+        gsub( /^ +| +$/, "", columnList )     # trim leading/trailing spaces
+        gsub( /`/, "\"", columnList )         # convert backticks to double quotes
+
+        # Generate CREATE INDEX statement
+        print "CREATE INDEX \"idx_" alterTableName "_" alterIndexName "\" ON \"" alterTableName "\" (" columnList ");"
+      }
+    }
+    # If it's not an ADD INDEX, we just skip it
+
+    # Reset variables
+    inAlterTable = 0
+    alterStatement = ""
+    alterTableName = ""
+    alterIndexName = ""
+    isAddIndex = 0
+  }
+  next
+}
+
 # print the CREATE line as is and capture the table name
 /^(CREATE|create)/ {
   if( $0 ~ /IF NOT EXISTS|if not exists/ || $0 ~ /TEMPORARY|temporary/ ){
@@ -172,10 +229,34 @@ aInc == 1 && /PRIMARY KEY|primary key/ { next }
 # Replace COLLATE xxx_xxxx_xx statements with COLLATE BINARY
 / (COLLATE|collate) [a-z0-9_]*/ { gsub( /(COLLATE|collate) [a-z0-9_]*/, "COLLATE BINARY" ) }
 
+# Handle closing paren of multi-line constraints
+/^   *\)/ {
+  if( prev ){
+    if( firstInTable ){
+      print prev
+      firstInTable = 0
+    }
+    else {
+      if( firstInConstraint ){
+        print prev
+        firstInConstraint = 0
+      }
+      else {
+        print "," prev
+      }
+    }
+  }
+  print
+  prev = ""
+  firstInConstraint = 0
+  next
+}
+
 # Print all fields definition lines except the `KEY` lines.
 /^  / && !/^(  (KEY|key)|\);)/ {
   if( match( $0, /[^"`]AUTO_INCREMENT|auto_increment[^"`]/) ){
     aInc = 1
+    gsub( /PRIMARY KEY/, "" )
     gsub( /AUTO_INCREMENT|auto_increment/, "PRIMARY KEY AUTOINCREMENT" )
   }
   gsub( /(UNIQUE KEY|unique key) (`.*`|".*") /, "UNIQUE " )
@@ -210,13 +291,32 @@ aInc == 1 && /PRIMARY KEY|primary key/ { next }
   gsub( / (COMMENT|comment).+$/, "" )
   # Get commas off end of line
   gsub( /,.?$/, "" )
+
   if( prev ){
     if( firstInTable ){
       print prev
       firstInTable = 0
     }
     else {
-      print "," prev
+      # Don't add comma if first item in constraint
+      if( firstInConstraint ){
+        print prev
+        firstInConstraint = 0
+      }
+      else {
+        print "," prev
+      }
+    }
+
+    # Check if what we just printed opens a constraint
+    checkPrev = prev
+    openParens = gsub( /\(/, "(", checkPrev )
+    closeParens = gsub( /\)/, ")", checkPrev )
+
+    if( match( prev, /(PRIMARY KEY|primary key|FOREIGN KEY|foreign key|UNIQUE|unique|CHECK|check)\(/ ) ){
+      if( openParens > closeParens ){
+        firstInConstraint = 1
+      }
     }
   }
   else {
@@ -226,6 +326,7 @@ aInc == 1 && /PRIMARY KEY|primary key/ { next }
       print ","
     }
   }
+
   prev = $1
 }
 
